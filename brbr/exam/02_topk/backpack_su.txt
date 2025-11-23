@@ -1,0 +1,1059 @@
+/*
+ * Copyright © 2020~2024 Shanghai Biren Technology Co., Ltd. All rights
+ * reserved.
+ */
+
+#include "topk.h"
+#include <limits>
+#include <iostream>
+#include <vector>
+#include <queue>
+
+/// \brief This is the topK kernel. Topk op is to get the top 16 largest data
+/// from input tensor
+///
+/// \param[out] output Top16 output tensor
+/// \param[out] output_idx The linear index of output tensor.
+/// From examples:
+/// when coordinate is [2, 3, 4], the linear index is 2 * H * W + 3 * W + 4
+/// \param[in] input input tensor, shape is [N, H, W]
+/// \param[in] N batch size
+/// \param[in] H height
+/// \param[in] W wight
+void gpuTop16(UmaVector<float, 16> output, UmaVector<uint32_t, 16> output_idx,
+              UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input, uint32_t N,
+              uint32_t H, uint32_t W, suStream_t stream) {
+    // coding here...
+    suStreamCreate(&stream);
+    
+    Element *elem_out = nullptr;
+    suMallocDevice(&elem_out, 1024*sizeof(Element));
+    suMemset(elem_out, 0, 1024*sizeof(Element));
+
+    uint32_t spcNum = SPC_NUM;
+    uint32_t threadNum = THREAD_NUM;
+
+    suLaunchKernel(gpuTop16, spcNum, threadNum, 0, stream, elem_out, input, N, H, W);
+    suDeviceSynchronize();
+
+    suStreamDestroy(stream);
+
+    Element *h_elem_out = new Element[1024];
+    suMemcpy(h_elem_out, elem_out, 1024*sizeof(elem_out));
+    Element *h_elem_out_top16 = new Element[TOP_K];
+    getTopK(h_elem_out, 1024, h_elem_out_top16, TOP_K);
+
+    float *h_output = new float[TOP_K];
+    uint32_t *h_output_idx = new uint32_t[TOP_K];
+    for (uint32_t i = 0; i < TOP_K; i++) {
+        h_output[i] = h_elem_out_top16[i].value;
+        h_output_idx[i] = h_elem_out_top16[i].index;
+    }
+    output.copyFromRawData(suDenseRowMajor, h_output);
+    output_idx.copyFromRawData(suDenseRowMajor, h_output_idx);
+    output.moveToDevice();
+    output_idx.moveToDevice();
+}
+
+// Function to get the top k maximum elements
+void getTopK(Element* elements, int total, Element* topK, int k) {
+    std::priority_queue<Element> minHeap;  // Min heap
+
+    for (int i = 0; i < total; ++i) {
+        // If the size of the heap is less than k, insert directly
+        if (minHeap.size() < k) {
+            minHeap.push(elements[i]);
+        } else if (elements[i].value > minHeap.top().value) {
+            // If the current element is greater than the top element, replace the top element
+            minHeap.pop();
+            minHeap.push(elements[i]);
+        }
+    }
+
+    // Store the results into the topK array
+    for (int i = 0; i < k; ++i) {
+        topK[i] = minHeap.top();
+        minHeap.pop();
+    }
+
+    // Reverse to get the order from largest to smallest
+    std::reverse(topK, topK + k);
+}
+
+__global_mega__ 
+__launch_bounds__(THREAD_NUM) void gpuTop16(Element* elem_out,
+              UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input, uint32_t N,
+              uint32_t H, uint32_t W) {
+    uint32_t h_stride = 2 * warp_count * SPC_NUM;
+    // uint32_t global_thread_idx = block_idx.x*THREAD_NUM + warp_idx*warp_size + warp_thread_idx;
+    // uint32_t global_warp_idx = block_idx.x*warp_count + warp_idx;
+    uint32_t warp_idx_per_cu = WARP_IDX_GLB_TO_WARP_IDX_PER_CU(warp_idx);  // 0~128
+    uint32_t thread_idx_per_cu = warp_idx_per_cu * warp_size + warp_thread_idx;  // 0~4097
+
+    // initial
+    // half data & half idx
+    __shared__ Element smem[MAX_SMEM_SIZE_ELEM];
+    smem[thread_idx_per_cu].value = -std::numeric_limits<float>::infinity();
+    smem[thread_idx_per_cu].index = -1;
+    /*
+    if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+        #pragma unroll
+        for (uint32_t i = 0; i < MAX_SMEM_SIZE_ELEM; i++) {
+            smem[i].value = -std::numeric_limits<float>::infinity();
+            smem[i].index = -1;
+        }
+    }
+    */
+
+    __syncthreads();
+
+    Element local_elem_x;
+    Element local_elem_y;
+    Element local_elem_merge_1;
+    Element local_elem_merge_2;
+    bool is_first_visit = true;
+    // load data & sort in local thread
+    for (uint32_t n = 0; n < N; n++) {
+        for (uint32_t h = 2*warp_idx + 2*block_idx.x*warp_count; h < H; h += h_stride) {
+            for (uint32_t w = 0; w < W; w += warp_size) {
+                __short_vector<FP32, 2> sv(0.0f);
+                wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+                local_elem_x.value = sv.x;
+                local_elem_x.index = get_global_data_idx(n, h, w+warp_thread_idx, H, W);
+                smem[thread_idx_per_cu] = local_elem_x;
+                // TODO: sort1 4096(unsorted) => 2048(bitonic by 32)
+                find_topk_per_warp(smem+thread_idx_per_cu, smem[thread_idx_per_cu]);  // 4096(unsorted) => 4096(bitonic by 32)
+                __syncthreads();
+                REDUCE();
+                __syncthreads();
+                REBUILD();
+                __syncthreads();
+                if (thread_idx_per_cu < (MAX_SMEM_SIZE_ELEM >> 1)) {
+                    local_elem_merge = smem[thread_idx_per_cu];
+                }
+                __syncthreads();
+
+                local_elem_y.value = sv.y;
+                local_elem_y.index = get_global_data_idx(n, h+1, w+warp_thread_idx, H, W);
+                smem[thread_idx_per_cu] = local_elem_y;
+                // TODO: sort2 4096(unsorted) => 2048(bitonic by 32)
+                find_topk_per_warp(smem+thread_idx_per_cu, smem[thread_idx_per_cu]);
+                __syncthreads();
+                REDUCE();
+                __syncthreads();
+                REBUILD();
+                __syncthreads();
+                if (thread_idx_per_cu > (MAX_SMEM_SIZE_ELEM >> 1)) {
+                    local_elem_merge_1 = smem[thread_idx_per_cu - (MAX_SMEM_SIZE_ELEM >> 1)];
+                }
+                __syncthreads();
+
+                // TODO: sort3 4096(bitonic by 32) => 2048(bitonic by 32)
+                smem[thread_idx_per_cu] = local_elem_merge_1;
+                REDUCE();
+                __syncthreads();
+                REBUILD();
+                __syncthreads();
+
+                if (is_first_visit) {
+                    is_first_visit = false;
+                    // TODO: put data in the front part of local_elem_merge_2
+                    if (thread_idx_per_cu < (MAX_SMEM_SIZE_ELEM >> 1)) {
+                        local_elem_merge_2 = smem[thread_idx_per_cu];
+                    }
+                } else {
+                    // TODO: put data in the latter part of local_elem_merge_2
+                    if (thread_idx_per_cu > (MAX_SMEM_SIZE_ELEM >> 1)) {
+                        local_elem_merge_2 = smem[thread_idx_per_cu - (MAX_SMEM_SIZE_ELEM >> 1)];
+                    }
+                    // TODO: sort4 last 2048 + this 2048 = 4096(bitonic by 32) => 2048(bitonic by 32)
+                    smem[thread_idx_per_cu] = local_elem_merge_2;
+                    REDUCE();
+                    __syncthreads();
+                    REBUILD();
+                    __syncthreads();
+                    // TODO: store result into local_elem_merge_2
+                    if (thread_idx_per_cu < (MAX_SMEM_SIZE_ELEM >> 1)) {
+                        local_elem_merge_2 = smem[thread_idx_per_cu];
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    for (uint32_t i = 1; i < 16; i++) {
+        REBUILD();
+        __syncthreads();
+        REDUCE(i);
+        __syncthreads();
+    }
+
+    // store output
+    if (thread_idx_per_cu < 16) {
+        elem_out[block_idx.x*CU_PER_SPC*16+WARP_IDX_TO_CU_IDX(warp_idx)*16+warp_thread_idx] = smem[warp_thread_idx];
+    }
+}
+
+__forceinline__
+__device__ uint32_t get_global_data_idx(uint32_t n, uint32_t h, uint32_t w, uint32_t H, uint32_t W) {
+    return n*H*W + h*W + w;
+}
+
+// deal with data in a warp
+__forceinline__
+__device__ void find_topk_per_warp(Element* dst, Element src) {
+    bool reverse = false;
+    bool swap = false;
+    int lane_mask;
+    Element tmp;
+
+    // RUN2: 2 len bitonic arr ==(bitonic sort)==> 4 len bitonic arr
+    lane_mask = 1;
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    reverse = (warp_thread_idx & 0x2) != 0;
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+
+
+    // RUN4: 4 len bitonic arr ==(bitonic sort)==> 8 len bitonic arr
+    lane_mask = 2;  // << 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    reverse = (warp_thread_idx & 0x4) != 0;
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+
+
+    // RUN8: 8 len bitonic arr ==(bitonic sort)==> 16 len bitonic arr
+    lane_mask = 4;  // << 2
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    reverse = (warp_thread_idx & 0x8) != 0;
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+    lane_mask = 2;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+
+
+    // RUN16: 16 len bitonic arr ==(bitonic sort)==> 32 len bitonic arr
+    lane_mask = 8;  // << 3
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    reverse = (warp_thread_idx & 0x16) != 0;
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+    lane_mask = 4;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+    lane_mask = 2;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+}
+
+__forceinline__
+__device__ void bitonic_sort_16(Element* dst, Element src) {
+    bool reverse = false;
+    bool swap = false;
+    int lane_mask;
+    Element tmp;
+
+    // RUN16: 16 len bitonic arr ==(bitonic sort)==> 32 len bitonic arr
+    lane_mask = 8;  // << 3
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    reverse = (warp_thread_idx & 0x16) != 0;
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+    lane_mask = 4;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+    lane_mask = 2;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    swap = reverse ^ (src.value < tmp.value) ^ ((lane_mask & warp_thread_idx) != 0);
+    if (swap) {*dst = tmp;}
+}
+
+__host__ __device__ Element max(const Element& a, const Element& b) {
+    return (a.value > b.value) ? a : b;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+基本可用，但对于小tensor会有一些错误，且性能不够，需要修复
+/*
+ * Copyright © 2020~2024 Shanghai Biren Technology Co., Ltd. All rights
+ * reserved.
+ */
+
+#include "topk.h"
+#include <limits>
+#include <iostream>
+#include <vector>
+#include <queue>
+
+/// \brief This is the topK kernel. Topk op is to get the top 16 largest data
+/// from input tensor
+///
+/// \param[out] output Top16 output tensor
+/// \param[out] output_idx The linear index of output tensor.
+/// From examples:
+/// when coordinate is [2, 3, 4], the linear index is 2 * H * W + 3 * W + 4
+/// \param[in] input input tensor, shape is [N, H, W]
+/// \param[in] N batch size
+/// \param[in] H height
+/// \param[in] W wight
+void gpuTop16(UmaVector<float, 16> output, UmaVector<uint32_t, 16> output_idx,
+              UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input, uint32_t N,
+              uint32_t H, uint32_t W, suStream_t stream) {
+    // coding here...
+    suStreamCreate(&stream);
+    
+    Element *elem_out = nullptr;
+    suMallocDevice(&elem_out, 1024*sizeof(Element));
+    suMemset(elem_out, 0, 1024*sizeof(Element));
+
+    uint32_t spcNum = SPC_NUM;
+    uint32_t threadNum = THREAD_NUM;
+
+    suLaunchKernel(gpuTop16Kernel, spcNum, threadNum, 0, stream, elem_out, input, N, H, W);
+    suDeviceSynchronize();
+
+    suStreamDestroy(stream);
+
+    Element *h_elem_out = new Element[1024];
+    suMemcpy(h_elem_out, elem_out, 1024*sizeof(elem_out));
+    Element *h_elem_out_top16 = new Element[TOP_K];
+    getTopK(h_elem_out, 1024, h_elem_out_top16, TOP_K);
+    /*
+    for (int i = 0; i < 1024; ++i) {
+        std::cout << "index:" << h_elem_out[i].index << '\n';
+        std::cout << "value:" << h_elem_out[i].value << '\n';
+    }
+    */
+
+    float *h_output = new float[TOP_K];
+    uint32_t *h_output_idx = new uint32_t[TOP_K];
+    for (uint32_t i = 0; i < TOP_K; i++) {
+        h_output[i] = h_elem_out_top16[i].value;
+        h_output_idx[i] = h_elem_out_top16[i].index;
+    }
+    output.copyFromRawData(suDenseRowMajor, h_output);
+    output_idx.copyFromRawData(suDenseRowMajor, h_output_idx);
+    output.moveToDevice();
+    output_idx.moveToDevice();
+}
+
+// Function to retrieve the top k elements from the elements array
+void getTopK(Element* elements, int total, Element* topK, int k) {
+    if (k <= 0 || total <= 0) {
+        return; // Handle invalid parameters
+    }
+
+    // Use a min-heap to store the top k elements
+    auto cmp = [](const Element& a, const Element& b) {
+        return a > b; // Use overloaded operator to maintain min-heap property
+    };
+    std::priority_queue<Element, std::vector<Element>, decltype(cmp)> minHeap(cmp);
+
+    // Iterate through all elements
+    for (int i = 0; i < total; ++i) {
+        if (minHeap.size() < k) {
+            minHeap.push(elements[i]); // Push to the heap if its size is less than k
+        } else if (elements[i] > minHeap.top()) {
+            minHeap.push(elements[i]); // Push the new element if it's larger than the smallest in the heap
+            minHeap.pop(); // Remove the smallest element to maintain the size of k
+        }
+    }
+
+    // Extract results from the heap into the topK array
+    for (int i = 0; i < k && !minHeap.empty(); ++i) {
+        topK[i] = minHeap.top();
+        minHeap.pop();
+    }
+}
+
+__global_mega__ 
+__launch_bounds__(THREAD_NUM) void gpuTop16Kernel(Element* elem_out,
+              UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input, uint32_t N,
+              uint32_t H, uint32_t W) {
+    uint32_t h_stride = 2 * warp_count * SPC_NUM;
+    uint32_t warp_idx_per_cu = WARP_IDX_GLB_TO_WARP_IDX_PER_CU(warp_idx);  // 0~32
+    uint32_t thread_idx_per_cu = warp_idx_per_cu * warp_size + warp_thread_idx;  // 0~1023
+
+    // initial
+    // half data & half idx
+    __shared__ Element smem[MAX_SMEM_SIZE_ELEM/2];
+    smem[thread_idx_per_cu].value = -std::numeric_limits<float>::infinity();
+    smem[thread_idx_per_cu].index = 0;
+
+    __syncthreads();
+
+    Element lmem;
+    Element local_elem_x;
+    Element local_elem_y;
+    Element local_elem_merge;
+    bool is_first_visit = true;
+    // load data & sort in local thread
+    for (uint32_t n = 0; n < N; n++) {
+        for (uint32_t h = 2*warp_idx + 2*block_idx.x*warp_count; h < H; h += h_stride) {
+            for (uint32_t w = 0; w < W; w += warp_size) {
+                __short_vector<FP32, 2> sv(0.0f);
+                wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+                local_elem_x.value = sv.x;
+                local_elem_x.index = get_global_data_idx(n, h, w+warp_thread_idx, H, W);
+                smem[thread_idx_per_cu] = local_elem_x;
+
+                local_elem_y.value = sv.y;
+                local_elem_y.index = get_global_data_idx(n, h+1, w+warp_thread_idx, H, W);
+                smem[thread_idx_per_cu+THREAD_NUM_PER_CU] = local_elem_y;
+
+
+                // TODO: sort1 2048(unsorted) => 1024(bitonic by 32)
+                find_topk_per_warp(smem+thread_idx_per_cu, smem[thread_idx_per_cu]);
+                find_topk_per_warp(smem+thread_idx_per_cu+THREAD_NUM_PER_CU, smem[thread_idx_per_cu+THREAD_NUM_PER_CU]);
+                __syncthreads();
+                REDUCE();
+                __syncthreads();
+                REBUILD();
+                __syncthreads();
+
+
+                if (is_first_visit) {
+                    is_first_visit = false;
+                    local_elem_merge = smem[thread_idx_per_cu];
+                } else {
+                    // TODO: sort2 2048(bitonic by 32) => 1024(bitonic by 32)
+                    smem[thread_idx_per_cu+THREAD_NUM_PER_CU] = local_elem_merge;
+                    __syncthreads();
+                    REDUCE();
+                    __syncthreads();
+                    REBUILD();
+                    __syncthreads();
+                    local_elem_merge = smem[thread_idx_per_cu];
+                }
+                __syncthreads();
+            }
+        }
+    }
+    
+    for (uint32_t i = 0; i < 6; i++) {
+        REBUILD();
+        __syncthreads();
+        REDUCE();
+        __syncthreads();
+    }
+
+    // store output
+    if (thread_idx_per_cu < 16) {
+        elem_out[block_idx.x*CU_PER_SPC*16+WARP_IDX_TO_CU_IDX(warp_idx)*16+warp_thread_idx] = smem[warp_thread_idx];
+    }
+}
+
+__forceinline__
+__device__ uint32_t get_global_data_idx(uint32_t n, uint32_t h, uint32_t w, uint32_t H, uint32_t W) {
+    return n*H*W + h*W + w;
+}
+
+// deal with data in a warp
+__forceinline__
+__device__ void find_topk_per_warp(Element* dst, Element src) {
+    bool reverse = false;
+    bool lane_reverse = false;
+    bool swap = false;
+    uint32_t lane_mask;
+    Element tmp;
+
+    // RUN2: 2 len bitonic arr ==(bitonic sort)==> 4 len bitonic arr
+    lane_mask = 1;
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    reverse = ((warp_thread_idx & 0x2) != 0);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+
+    // RUN4: 4 len bitonic arr ==(bitonic sort)==> 8 len bitonic arr
+    lane_mask = 2;  // << 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    reverse = ((warp_thread_idx & 0x4) != 0);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+
+
+
+
+    // RUN8: 8 len bitonic arr ==(bitonic sort)==> 16 len bitonic arr
+    lane_mask = 4;  // << 2
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    reverse = (warp_thread_idx & 0x8) != 0;
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 2;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+
+
+    // RUN16: 16 len bitonic arr ==(bitonic sort)==> 32 len bitonic arr
+    lane_mask = 8;  // << 3
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    reverse = (warp_thread_idx & 0x16) != 0;
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 4;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 2;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+}
+
+__forceinline__
+__device__ void bitonic_sort_16(Element* dst, Element src) {
+    bool reverse = false;
+    bool lane_reverse = false;
+    bool swap = false;
+    int lane_mask;
+    Element tmp;
+
+    // RUN16: 16 len bitonic arr ==(bitonic sort)==> 32 len bitonic arr
+    lane_mask = 8;  // << 3
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    reverse = (warp_thread_idx & 0x16) != 0;
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 4;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 2;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    swap = reverse ^ (src.value < tmp.value) ^ lane_reverse;
+    if (swap) {*dst = tmp; src = tmp;}
+}
+
+__host__ __device__ Element max(const Element& a, const Element& b) {
+    return (a.value > b.value) ? a : b;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// 最新版本，大数据速度尚可，小数据和中等数据需要优化
+/*
+ * Copyright © 2020~2024 Shanghai Biren Technology Co., Ltd. All rights
+ * reserved.
+ */
+
+#include "topk.h"
+#include <limits>
+#include <iostream>
+#include <vector>
+#include <queue>
+
+/// \brief This is the topK kernel. Topk op is to get the top 16 largest data
+/// from input tensor
+///
+/// \param[out] output Top16 output tensor
+/// \param[out] output_idx The linear index of output tensor.
+/// From examples:
+/// when coordinate is [2, 3, 4], the linear index is 2 * H * W + 3 * W + 4
+/// \param[in] input input tensor, shape is [N, H, W]
+/// \param[in] N batch size
+/// \param[in] H height
+/// \param[in] W wight
+void gpuTop16(UmaVector<float, 16> output, UmaVector<uint32_t, 16> output_idx,
+              UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input, uint32_t N,
+              uint32_t H, uint32_t W, suStream_t stream) {
+    // coding here...
+    suStreamCreate(&stream);
+    
+    Element *elem_out = nullptr;
+    suMallocDevice(&elem_out, 1024*sizeof(Element));
+    suMemset(elem_out, 0, 1024*sizeof(Element));
+
+    uint32_t spcNum = SPC_NUM;
+    uint32_t threadNum = THREAD_NUM;
+
+    suLaunchKernel(gpuTop16Kernel, spcNum, threadNum, 0, stream, elem_out, input, N, H, W);
+    suDeviceSynchronize();
+
+    suStreamDestroy(stream);
+
+    Element *h_elem_out = new Element[1024];
+    suMemcpy(h_elem_out, elem_out, 1024*sizeof(elem_out));
+    Element *h_elem_out_top16 = new Element[TOP_K];
+    getTopK(h_elem_out, 1024, h_elem_out_top16, TOP_K);
+
+    /*
+    std::cout << std::fixed << std::setprecision(7);
+    for (uint32_t i = 0; i < 16; ++i) {
+        std::cout << "index:" << h_elem_out[i].index << '\n';
+        std::cout << "value:" << h_elem_out[i].value << '\n';
+    }
+    */
+    
+    
+
+    float *h_output = new float[TOP_K];
+    uint32_t *h_output_idx = new uint32_t[TOP_K];
+    for (uint32_t i = 0; i < TOP_K; i++) {
+        h_output[i] = h_elem_out_top16[i].value;
+        h_output_idx[i] = h_elem_out_top16[i].index;
+    }
+    output.copyFromRawData(suDenseRowMajor, h_output);
+    output_idx.copyFromRawData(suDenseRowMajor, h_output_idx);
+    output.moveToDevice();
+    output_idx.moveToDevice();
+}
+
+// Function to retrieve the top k elements from the elements array
+void getTopK(Element* elements, int total, Element* topK, int k) {
+    if (k <= 0 || total <= 0) {
+        return; // Handle invalid parameters
+    }
+
+    // Use a min-heap to store the top k elements
+    auto cmp = [](const Element& a, const Element& b) {
+        return a > b; // Use overloaded operator to maintain min-heap property
+    };
+    std::priority_queue<Element, std::vector<Element>, decltype(cmp)> minHeap(cmp);
+
+    // Iterate through all elements
+    for (int i = 0; i < total; ++i) {
+        if (minHeap.size() < k) {
+            minHeap.push(elements[i]); // Push to the heap if its size is less than k
+        } else if (elements[i] > minHeap.top()) {
+            minHeap.push(elements[i]); // Push the new element if it's larger than the smallest in the heap
+            minHeap.pop(); // Remove the smallest element to maintain the size of k
+        }
+    }
+
+    // Extract results from the heap into the topK array
+    for (int i = 0; i < k && !minHeap.empty(); ++i) {
+        topK[i] = minHeap.top();
+        minHeap.pop();
+    }
+
+    // Reverse the topK array to get results in descending order
+    std::reverse(topK, topK + k);
+}
+
+__global_mega__ 
+__launch_bounds__(THREAD_NUM) void gpuTop16Kernel(Element* elem_out,
+              UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input, uint32_t N,
+              uint32_t H, uint32_t W) {
+    uint32_t h_stride = 2 * warp_count * SPC_NUM;
+    uint32_t warp_idx_per_cu = WARP_IDX_GLB_TO_WARP_IDX_PER_CU(warp_idx);  // 0~32
+    uint32_t thread_idx_per_cu = warp_idx_per_cu * warp_size + warp_thread_idx;  // 0~1023
+
+    // initial
+    // half data & half idx
+    __shared__ Element smem[MAX_SMEM_SIZE_ELEM/2];
+    smem[thread_idx_per_cu].value = -std::numeric_limits<float>::infinity();
+    smem[thread_idx_per_cu].index = 0;
+
+    __syncthreads();
+
+    Element lmem;
+    Element local_elem_merge;
+    bool is_first_visit = true;
+    uint32_t H0 = nextPowerOfTwo(H);  // corner case
+    H0 = (H0 < 256) ? 256 : H0;  // corner case
+    // load data & sort in local thread
+    for (uint32_t n = 0; n < N; n++) {
+        for (uint32_t h = 2*warp_idx + 2*block_idx.x*warp_count; h < H0; h += h_stride) {
+            for (uint32_t w = 0; w < W; w += warp_size) {
+                Element local_elem_x;
+                Element local_elem_y;
+                local_elem_x.set(-std::numeric_limits<float>::infinity(), 0);
+                local_elem_y.set(-std::numeric_limits<float>::infinity(), 0);
+
+                // corner case
+                if (h < H) {
+                    if (h+1 >= H) {
+                        __short_vector<FP32, 1> sv(-std::numeric_limits<float>::infinity());
+                        wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+                        if (w + warp_thread_idx < W) {
+                            local_elem_x.value = sv.x;
+                            local_elem_x.index = get_global_data_idx(n, h, w+warp_thread_idx, H, W);
+                        }
+                    } else {
+                        __short_vector<FP32, 2> sv(-std::numeric_limits<float>::infinity());
+                        wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+                        // only load sv when (w + warp_thread_idx) in bondary
+                        if (w + warp_thread_idx < W) {
+                            local_elem_x.value = sv.x;
+                            local_elem_x.index = get_global_data_idx(n, h, w+warp_thread_idx, H, W);
+                            local_elem_y.value = sv.y;
+                            local_elem_y.index = get_global_data_idx(n, h+1, w+warp_thread_idx, H, W);
+                        }
+                    }
+                }
+
+                smem[thread_idx_per_cu] = local_elem_x;
+                smem[thread_idx_per_cu+THREAD_NUM_PER_CU] = local_elem_y;
+
+                // TODO: sort1 2048(unsorted) => 1024(bitonic by 32)
+                find_topk_per_warp(smem+thread_idx_per_cu, smem[thread_idx_per_cu]);
+                find_topk_per_warp(smem+thread_idx_per_cu+THREAD_NUM_PER_CU, smem[thread_idx_per_cu+THREAD_NUM_PER_CU]);
+                __syncthreads();
+                REDUCE();
+                __syncthreads();
+                REBUILD();
+                __syncthreads();
+
+
+                if (is_first_visit) {
+                    is_first_visit = false;
+                    local_elem_merge = smem[thread_idx_per_cu];
+                } else {
+                    // TODO: sort2 2048(bitonic by 32) => 1024(bitonic by 32)
+                    smem[thread_idx_per_cu+THREAD_NUM_PER_CU] = local_elem_merge;
+                    __syncthreads();
+                    REDUCE();
+                    __syncthreads();
+                    REBUILD();
+                    __syncthreads();
+                    local_elem_merge = smem[thread_idx_per_cu];
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    
+    for (uint32_t i = 0; i < 6; i++) {
+        REBUILD();
+        __syncthreads();
+        REDUCE();
+        __syncthreads();
+    }
+
+    // store output
+    if (thread_idx_per_cu < 16) {
+        elem_out[block_idx.x*CU_PER_SPC*16+WARP_IDX_TO_CU_IDX(warp_idx)*16+warp_thread_idx] = smem[warp_thread_idx];
+    }
+}
+
+__forceinline__
+__device__ uint32_t get_global_data_idx(uint32_t n, uint32_t h, uint32_t w, uint32_t H, uint32_t W) {
+    return n*H*W + h*W + w;
+}
+
+__forceinline__
+__device__ uint32_t nextPowerOfTwo(uint32_t H) {
+    if (H == 0) return 1; // Handle special case when H is 0
+
+    // Check if H is a power of 2
+    if ((H & (H - 1)) == 0) {
+        return H; // If it is a power of 2, return H directly
+    }
+
+    // Find the most significant bit
+    uint32_t msb = 1;
+    while (H >>= 1) { // Right shift until H is 0
+        msb <<= 1; // Left shift msb to track the most significant bit
+    }
+
+    // Left shift by one to get the next power of 2
+    return msb << 1; // Round up to the next power of 2
+}
+
+
+// deal with data in a warp
+__forceinline__
+__device__ void find_topk_per_warp(Element* dst, Element src) {
+    bool reverse = false;
+    bool lane_reverse = false;
+    bool is_equal = false;
+    bool swap = false;
+    uint32_t lane_mask;
+    Element tmp;
+
+    // RUN2: 2 len bitonic arr ==(bitonic sort)==> 4 len bitonic arr
+    lane_mask = 1;
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    reverse = ((warp_thread_idx & 2) != 0);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src.value = tmp.value; src.index = tmp.index;};
+
+
+    // RUN4: 4 len bitonic arr ==(bitonic sort)==> 8 len bitonic arr
+    lane_mask = 2;  // << 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    reverse = ((warp_thread_idx & 4) != 0);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src.value = tmp.value; src.index = tmp.index;};
+
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src.value = tmp.value; src.index = tmp.index;};
+
+
+
+    // RUN8: 8 len bitonic arr ==(bitonic sort)==> 16 len bitonic arr
+    lane_mask = 4;  // << 2
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    reverse = (warp_thread_idx & 8) != 0;
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 2;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src = tmp;}
+
+
+
+
+    // RUN16: 16 len bitonic arr ==(bitonic sort)==> 32 len bitonic arr
+    lane_mask = 8;  // << 3
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    reverse = (warp_thread_idx & 16) != 0;
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 4;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 2;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src = tmp;}
+}
+
+__forceinline__
+__device__ void bitonic_sort_16(Element* dst, Element src) {
+    bool reverse = false;
+    bool lane_reverse = false;
+    bool is_equal = false;
+    bool swap = false;
+    int lane_mask;
+    Element tmp;
+
+    // RUN16: 16 len bitonic arr ==(bitonic sort)==> 32 len bitonic arr
+    lane_mask = 8;  // << 3
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    reverse = (warp_thread_idx & 16) != 0;
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 4;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 2;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src = tmp;}
+
+    lane_mask = 1;  // >> 1
+    tmp.value = __shfl_xor_sync(0, src.value, lane_mask, 32);
+    tmp.index = __shfl_xor_sync(0, src.index, lane_mask, 32);
+    lane_reverse = ((lane_mask & warp_thread_idx) != 0);
+    is_equal = (src.value == tmp.value);
+    swap = (reverse ^ (src.value < tmp.value) ^ lane_reverse) & (!is_equal);
+    if (swap) {*dst = tmp; src = tmp;}
+}
+
+__host__ __device__ Element max(const Element& a, const Element& b) {
+    return (a.value > b.value) ? a : b;
+}

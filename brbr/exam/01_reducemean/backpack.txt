@@ -1,0 +1,400 @@
+// 不同版本代码备份
+// 请勿修改此文件！！！
+// burst 2
+__global_mega__ 
+__launch_bounds__(4096) void gpuReduceMeanKernel(float *output, UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input,
+                   int N, int H, int W) {
+    for (int n = block_idx.x; n < N; n += 16) {
+        for (int h = 2*warp_idx; h < H; h += 2*warp_count) {
+            for (int w = 0; w < W; w += warp_size) {
+                __short_vector<FP32, 2> sv;
+                wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+                atomicAdd(output, sv.x + sv.y);
+                __syncthreads();
+            }
+        }
+    }
+}
+
+
+
+
+// burst 1
+__global_mega__ 
+__launch_bounds__(4096) void gpuReduceMeanKernel(float *output, UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input,
+                   int N, int H, int W) {
+    for (int n = block_idx.x; n < N; n += 16) {
+        for (int h = warp_idx; h < H; h += warp_count) {
+            for (int w = 0; w < W; w += warp_size) {
+                __short_vector<FP32, 1> sv;
+                wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+                atomicAdd(output, sv.x);
+                __syncthreads();
+            }
+        }
+    }
+}
+
+
+
+
+// burst 2 + shfl_xor_sync
+__global_mega__ 
+__launch_bounds__(4096) void gpuReduceMeanKernel(float *output, UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input,
+                   int N, int H, int W) {
+    for (int n = block_idx.x; n < N; n += 16) {
+        for (int h = 2*warp_idx; h < H; h += 2*warp_count) {
+            __short_vector<FP32, 2> sv_sum(0.0f);
+            // get the value in the same warp
+            for (int w = 0; w < W; w += warp_size) {
+                __short_vector<FP32, 2> sv(0.0f);
+                wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+                
+                if (w + warp_thread_idx < W) {
+                    sv_sum += sv;
+                }
+            }
+            warp_reduce_sum(&(sv_sum.x), sv_sum.x);
+            warp_reduce_sum(&(sv_sum.y), sv_sum.y);
+            if (warp_thread_idx == 0) {
+                atomicAdd(output, sv_sum.x+sv_sum.y);
+            }
+        }
+    }
+}
+
+// Get sum of src in a warp.
+__device__ __forceinline__ void warp_reduce_sum(float *dst, float src) {
+    // mask is not valid now, fill in 0
+    // The current thread performs an XOR operation with the lanemask to get
+    // the source thread, and return the src of source thread.
+    float tmp = __shfl_xor_sync(0, src, 1, 32);
+    *dst = tmp + src;
+    tmp = __shfl_xor_sync(0, *dst, 2, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 4, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 8, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 16, 32);
+    *dst = *dst + tmp;
+}
+
+
+
+
+// burst 2 + shfl_xor_sync + shared_memory
+__global_mega__ 
+__launch_bounds__(4096) void gpuReduceMeanKernel(float *output, UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input,
+                   int N, int H, int W) {
+    for (int n = block_idx.x; n < N; n += 16) {
+        __shared__ float sum_per_cu;
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            sum_per_cu = 0.0f;
+        }
+        __syncthreads();
+        for (int h = 2*warp_idx; h < H; h += 2*warp_count) {
+            __short_vector<FP32, 2> sv_sum(0.0f);
+            // get the value in the same warp
+            for (int w = 0; w < W; w += warp_size) {
+                __short_vector<FP32, 2> sv(0.0f);
+                wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+                if (w + warp_thread_idx < W) {
+                    sv_sum += sv;
+                }
+            }
+            warp_reduce_sum(&(sv_sum.x), sv_sum.x);
+            warp_reduce_sum(&(sv_sum.y), sv_sum.y);
+            if (warp_thread_idx == 0) {
+                atomicAdd(&sum_per_cu, sv_sum.x+sv_sum.y);
+            }
+        }
+        __syncthreads();
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            atomicAdd(output, sum_per_cu);
+        }
+        __syncthreads();
+    }
+}
+
+// Get sum of src in a warp.
+__device__ __forceinline__ void warp_reduce_sum(float *dst, float src) {
+    // mask is not valid now, fill in 0
+    // The current thread performs an XOR operation with the lanemask to get
+    // the source thread, and return the src of source thread.
+    float tmp = __shfl_xor_sync(0, src, 1, 32);
+    *dst = tmp + src;
+    tmp = __shfl_xor_sync(0, *dst, 2, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 4, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 8, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 16, 32);
+    *dst = *dst + tmp;
+}
+
+
+
+
+// burst 4 + shfl_xor_sync + shared_memory
+// 并没有比burst2快
+__global_mega__ 
+__launch_bounds__(4096) void gpuReduceMeanKernel(float *output, UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input,
+                   int N, int H, int W) {
+    for (int n = block_idx.x; n < N; n += 16) {
+        __shared__ float sum_per_cu;
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            sum_per_cu = 0.0f;
+        }
+        __syncthreads();
+        // 这里for循环的起始以及步长是由于burst4模式下特殊的数据读取方式
+        for (int h = 2*warp_idx + (warp_idx/16)*32; h < H; h += 4*warp_count) {
+            __short_vector<FP32, 4> sv_sum(0.0f);
+            // get the value in the same warp
+            for (int w = 0; w < W; w += warp_size) {
+                __short_vector<FP32, 4> sv(0.0f);
+                wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+                
+                if (w + warp_thread_idx < W) {
+                    sv_sum += sv;
+                }
+            }
+            warp_reduce_sum(&(sv_sum.x), sv_sum.x);
+            warp_reduce_sum(&(sv_sum.y), sv_sum.y);
+            warp_reduce_sum(&(sv_sum.z), sv_sum.z);
+            warp_reduce_sum(&(sv_sum.w), sv_sum.w);
+            if (warp_thread_idx == 0) {
+                float sum_tmp;
+                sum_tmp = sv_sum.x+sv_sum.y+sv_sum.z+sv_sum.w;
+                atomicAdd(&sum_per_cu, sum_tmp);
+            }
+        }
+        __syncthreads();
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            atomicAdd(output, sum_per_cu);
+        }
+        __syncthreads();
+    }
+}
+
+// Get sum of src in a warp.
+__device__ __forceinline__ void warp_reduce_sum(float *dst, float src) {
+    // mask is not valid now, fill in 0
+    // The current thread performs an XOR operation with the lanemask to get
+    // the source thread, and return the src of source thread.
+    float tmp = __shfl_xor_sync(0, src, 1, 32);
+    *dst = tmp + src;
+    tmp = __shfl_xor_sync(0, *dst, 2, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 4, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 8, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 16, 32);
+    *dst = *dst + tmp;
+}
+
+
+
+// burst 2 + shfl_xor_sync + shared_memory + 任务切分方式由每个SPC每隔16个n处理一个改为每个SPC要在每个n中取一部分处理
+// 这种方法对第三个测试数据提升非常大，少了一倍的时间，比官方更快
+// 但是对第二个测试数据性能有影响，慢了一倍，猜测可能是数据不对齐问题导致的
+__global_mega__ 
+__launch_bounds__(4096) void gpuReduceMeanKernel(float *output, UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input,
+                   int N, int H, int W) {
+    int h_stride = 2*warp_count*16;
+    for (int n = 0; n < N; n++) {
+        __shared__ float sum_per_cu;
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            sum_per_cu = 0.0f;
+        }
+        __syncthreads();
+        for (int h = 2*warp_idx + 2*block_idx.x*warp_count; h < H; h += h_stride) {
+            __short_vector<FP32, 2> sv_sum(0.0f);
+            // get the value in the same warp
+            for (int w = 0; w < W; w += warp_size) {
+                __short_vector<FP32, 2> sv(0.0f);
+                wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+                if (w + warp_thread_idx < W) {
+                    sv_sum += sv;
+                }
+            }
+            warp_reduce_sum(&(sv_sum.x), sv_sum.x);
+            warp_reduce_sum(&(sv_sum.y), sv_sum.y);
+            if (warp_thread_idx == 0) {
+                atomicAdd(&sum_per_cu, sv_sum.x+sv_sum.y);
+            }
+        }
+        __syncthreads();
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            atomicAdd(output, sum_per_cu);
+        }
+        __syncthreads();
+    }
+}
+
+// Get sum of src in a warp.
+__device__ __forceinline__ void warp_reduce_sum(float *dst, float src) {
+    // mask is not valid now, fill in 0
+    // The current thread performs an XOR operation with the lanemask to get
+    // the source thread, and return the src of source thread.
+    float tmp = __shfl_xor_sync(0, src, 1, 32);
+    *dst = tmp + src;
+    tmp = __shfl_xor_sync(0, *dst, 2, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 4, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 8, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 16, 32);
+    *dst = *dst + tmp;
+}
+
+
+
+
+// 终极混合杂交版，哪种切分方式快就用哪个
+// 具体总结见excel数据以及白板推导
+__global_mega__ 
+__launch_bounds__(4096) void gpuReduceMeanKernel(float *output, UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input,
+                   int N, int H, int W) {
+    if (H >= 256*N) {
+        int h_stride = 2*warp_count*16;
+        __shared__ float sum_per_cu;
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            sum_per_cu = 0.0f;
+        }
+        __syncthreads();
+        for (int n = 0; n < N; n++) {
+            for (int h = 2*warp_idx + 2*block_idx.x*warp_count; h < H; h += h_stride) {
+                __short_vector<FP32, 2> sv_sum(0.0f);
+                // get the value in the same warp
+                for (int w = 0; w < W; w += warp_size) {
+                    __short_vector<FP32, 2> sv(0.0f);
+                    wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+                    if (w + warp_thread_idx < W) {
+                        sv_sum += sv;
+                    }
+                }
+                warp_reduce_sum(&(sv_sum.x), sv_sum.x);
+                warp_reduce_sum(&(sv_sum.y), sv_sum.y);
+                if (warp_thread_idx == 0) {
+                    atomicAdd(&sum_per_cu, sv_sum.x+sv_sum.y);
+                }
+            }
+        }
+        __syncthreads();
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            atomicAdd(output, sum_per_cu);
+        }
+        __syncthreads();
+    }
+    else {
+        __shared__ float sum_per_cu;
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            sum_per_cu = 0.0f;
+        }
+        __syncthreads();
+        for (int n = block_idx.x; n < N; n += 16) {
+            for (int h = 2*warp_idx; h < H; h += 2*warp_count) {
+                __short_vector<FP32, 2> sv_sum(0.0f);
+                // get the value in the same warp
+                for (int w = 0; w < W; w += warp_size) {
+                    __short_vector<FP32, 2> sv(0.0f);
+                    wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+                    if (w + warp_thread_idx < W) {
+                        sv_sum += sv;
+                    }
+                }
+                warp_reduce_sum(&(sv_sum.x), sv_sum.x);
+                warp_reduce_sum(&(sv_sum.y), sv_sum.y);
+                if (warp_thread_idx == 0) {
+                    atomicAdd(&sum_per_cu, sv_sum.x+sv_sum.y);
+                }
+            }
+        }
+        __syncthreads();
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            atomicAdd(output, sum_per_cu);
+        }
+        __syncthreads();
+    }
+}
+
+// Get sum of src in a warp.
+__device__ __forceinline__ void warp_reduce_sum(float *dst, float src) {
+    // mask is not valid now, fill in 0
+    // The current thread performs an XOR operation with the lanemask to get
+    // the source thread, and return the src of source thread.
+    float tmp = __shfl_xor_sync(0, src, 1, 32);
+    *dst = tmp + src;
+    tmp = __shfl_xor_sync(0, *dst, 2, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 4, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 8, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 16, 32);
+    *dst = *dst + tmp;
+}
+
+
+
+
+// 针对{1, 512, 512}专门设计的程序，充分利用所有thread，没啥用，还不如之前版本
+__global_mega__ 
+__launch_bounds__(4096) void gpuReduceMeanKernel(float *output, UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input,
+                   int N, int H, int W) {
+    int h_stride = 131072/H;
+    for (int n = 0; n < N; n++) {
+        __shared__ float sum_per_cu;
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            sum_per_cu = 0.0f;
+        }
+        __syncthreads();
+        for (int w = 32*((block_idx.x*128)/(H/2)); w < W; w += h_stride) {
+            __short_vector<FP32, 2> sv_sum(0.0f);
+            int h = (block_idx.x % 2) * 256 + warp_idx*2;
+            __short_vector<FP32, 2> sv(0.0f);
+            wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+            if (w + warp_thread_idx < W) {
+                sv_sum += sv;
+            }
+            warp_reduce_sum(&(sv_sum.x), sv_sum.x);
+            warp_reduce_sum(&(sv_sum.y), sv_sum.y);
+            if (warp_thread_idx == 0) {
+                atomicAdd(&sum_per_cu, sv_sum.x+sv_sum.y);
+            }
+        }
+        __syncthreads();
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            atomicAdd(output, sum_per_cu);
+        }
+        __syncthreads();
+    }
+}
+
+// Get sum of src in a warp.
+__device__ __forceinline__ void warp_reduce_sum(float *dst, float src) {
+    // mask is not valid now, fill in 0
+    // The current thread performs an XOR operation with the lanemask to get
+    // the source thread, and return the src of source thread.
+    float tmp = __shfl_xor_sync(0, src, 1, 32);
+    *dst = tmp + src;
+    tmp = __shfl_xor_sync(0, *dst, 2, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 4, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 8, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 16, 32);
+    *dst = *dst + tmp;
+}

@@ -1,0 +1,175 @@
+/*
+ * Copyright © 2020~2024 Shanghai Biren Technology Co., Ltd. All rights
+ * reserved.
+ */
+#include "reducemean.h"
+
+/// \brief This is the rducemean kernel. rducemean op is to get the mean value
+/// from input tensor
+///
+/// \param[out] output the ouput mean value
+/// \param[in] input input tensor, shape is [N, H, W]
+/// \param[in] N batch size
+/// \param[in] H height
+/// \param[in] W wight
+void gpuReduceMean(float *output, UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input,
+                   int N, int H, int W, suStream_t stream) {
+    // coding here...
+    // init output
+    suMemset(output, 0, 4);
+    suStreamCreate(&stream);
+
+    uint32_t spcNum = SPC_NUM;
+    uint32_t threadNum = THREAD_NUM;
+
+    float *sum_per_spc_arr = nullptr;
+    suMallocDevice(&sum_per_spc_arr, 16*sizeof(float));
+    suMemset(sum_per_spc_arr, 0, 16*sizeof(float));
+    suLaunchKernel(gpuReduceMeanKernel, spcNum, threadNum, 0, stream, sum_per_spc_arr, input, N, H, W);
+    suDeviceSynchronize();
+
+    suStreamDestroy(stream);
+
+
+    float *h_sum_per_spc_arr = new float[16];
+    suMemcpy(h_sum_per_spc_arr, sum_per_spc_arr, 16*sizeof(float));
+    float *h_output = new float(0.0f);
+    for (uint32_t i = 0; i < 16; i++) {
+        *h_output += h_sum_per_spc_arr[i];
+    }
+    *h_output = (*h_output)/(N * H * W);
+    suMemcpy(output, h_output, sizeof(float));
+
+    /*
+    float *h_output = new float;
+    suMemcpy(h_output, output, sizeof(float));
+    *h_output = (*h_output)/(N * H * W);
+    suMemcpy(output, h_output, sizeof(float));
+    */
+}
+
+__global_mega__ 
+__launch_bounds__(4096) void gpuReduceMeanKernel(float *sum_per_spc_arr, UmaDynMatrix3D<FP32, BLOCK_COL_MAJOR> input,
+                   int N, int H, int W) {
+    if (H >= 4096) {
+        uint32_t h_start = (warp_idx + block_idx.x*warp_count) << 1;
+        uint32_t h_stride = 2*warp_count*16;
+        uint32_t warp_idx_per_cu = WARP_IDX_GLB_TO_WARP_IDX_PER_CU(warp_idx);  // 0~32
+        uint32_t thread_idx_per_cu = warp_idx_per_cu * warp_size + warp_thread_idx;  // 0~1023
+        __shared__ float sum_per_warp[32];
+
+        if (warp_idx_per_cu == 0) {
+            sum_per_warp[warp_thread_idx] = 0.0f;
+        }
+
+        __short_vector<FP32, 2> sv_sum(0.0f);
+        for (uint32_t n = 0; n < N; n++) {
+            for (uint32_t h = h_start; h < H; h += h_stride) {
+                // get the value in the same warp
+                for (uint32_t w = 0; w < W; w += warp_size) {
+                    __short_vector<FP32, 2> sv(0.0f);
+                    wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+                    if (w + warp_thread_idx < W) {
+                        sv_sum += sv;
+                    }
+                }
+            }
+        }
+
+        warp_reduce_sum(&(sv_sum.x), sv_sum.x);
+        warp_reduce_sum(&(sv_sum.y), sv_sum.y);
+        if (warp_thread_idx == 0) {
+            sum_per_warp[warp_idx_per_cu] += sv_sum.x+sv_sum.y;
+        }
+
+        __syncthreads();
+        if (warp_idx_per_cu == 0) {
+            warp_reduce_sum(sum_per_warp, sum_per_warp[warp_thread_idx]);
+            if (warp_thread_idx == 0) {
+                atomicAdd(sum_per_spc_arr+block_idx.x, sum_per_warp[0]);
+            }
+        }
+        /*
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            float sum_per_cu = 0;
+            #pragma unroll
+            for (uint32_t i = 0; i < 32; i++) {
+                sum_per_cu += sum_per_warp[i];
+            }
+            atomicAdd(sum_per_spc_arr+block_idx.x, sum_per_cu);
+            // sum_per_spc_arr[block_idx.x*4+WARP_IDX_TO_CU_IDX(warp_idx)] = sum_per_cu;
+        }
+        */
+    }
+    else {
+        uint32_t h_start = (warp_idx << 1);
+        uint32_t h_stride = 2 * warp_count;
+        uint32_t w_start = warp_size*block_idx.x;
+        uint32_t w_stride = warp_size * SPC_NUM;
+        uint32_t warp_idx_per_cu = WARP_IDX_GLB_TO_WARP_IDX_PER_CU(warp_idx);  // 0~32
+        uint32_t thread_idx_per_cu = warp_idx_per_cu * warp_size + warp_thread_idx;  // 0~1023
+        __shared__ float sum_per_warp[32];
+
+        if (warp_idx_per_cu == 0) {
+            sum_per_warp[warp_thread_idx] = 0.0f;
+        }
+
+        __short_vector<FP32, 2> sv_sum(0.0f);
+        for (uint32_t n = 0; n < N; n++) {
+            for (uint32_t h = h_start; h < H; h += h_stride) {
+                // get the value in the same warp
+                for (uint32_t w = w_start; w < W; w += w_stride) {
+                    __short_vector<FP32, 2> sv(0.0f);
+                    wti::__load_matrix(&sv, input, Coordinate3D(n, h, w));
+
+                    if (w + warp_thread_idx < W) {
+                        sv_sum += sv;
+                    }
+                }
+            }
+        }
+
+        warp_reduce_sum(&(sv_sum.x), sv_sum.x);
+        warp_reduce_sum(&(sv_sum.y), sv_sum.y);
+        if (warp_thread_idx == 0) {
+            sum_per_warp[warp_idx_per_cu] += sv_sum.x+sv_sum.y;
+        }
+
+        __syncthreads();
+        if (warp_idx_per_cu == 0) {
+            warp_reduce_sum(sum_per_warp, sum_per_warp[warp_thread_idx]);
+            if (warp_thread_idx == 0) {
+                atomicAdd(sum_per_spc_arr+block_idx.x, sum_per_warp[0]);
+            }
+        }
+        /*
+        if (warp_thread_idx == 0 && (warp_idx == (0<<2) || warp_idx == (1<<2) || warp_idx == (2<<2) || warp_idx == (3<<2))) {
+            float sum_per_cu = 0;
+            #pragma unroll
+            for (uint32_t i = 0; i < 32; i++) {
+                sum_per_cu += sum_per_warp[i];
+            }
+            atomicAdd(sum_per_spc_arr+block_idx.x, sum_per_cu);
+            // sum_per_spc_arr[block_idx.x*4+WARP_IDX_TO_CU_IDX(warp_idx)] = sum_per_cu;
+        }
+        */
+    }
+}
+
+// Get sum of src in a warp.
+__device__ __forceinline__ void warp_reduce_sum(float *dst, float src) {
+    // mask is not valid now, fill in 0
+    // The current thread performs an XOR operation with the lanemask to get
+    // the source thread, and return the src of source thread.
+    float tmp = __shfl_xor_sync(0, src, 1, 32);
+    *dst = tmp + src;
+    tmp = __shfl_xor_sync(0, *dst, 2, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 4, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 8, 32);
+    *dst = *dst + tmp;
+    tmp = __shfl_xor_sync(0, *dst, 16, 32);
+    *dst = *dst + tmp;
+}
